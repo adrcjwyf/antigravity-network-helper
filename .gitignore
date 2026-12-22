@@ -3,3 +3,8 @@ __pycache__/
 *.log
 *.zip
 ipv4-policy.json
+
+.local-backups/
+runtime/
+*.exe
+*.pyc

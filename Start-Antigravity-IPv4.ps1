@@ -4,7 +4,13 @@
     [int]$ListenPort = 0
 )
 $ErrorActionPreference = 'Stop'
+$launcher=Join-Path $PSScriptRoot 'AntigravityLauncher.exe'
+if($ListenPort -eq 0 -and $Target -in @('Desktop','VSCode') -and (Test-Path -LiteralPath $launcher -PathType Leaf)){
+    [void][Diagnostics.Process]::Start($launcher,$Target)
+    return
+}
 . (Join-Path $PSScriptRoot 'Application-Lifetime.ps1')
+. (Join-Path $PSScriptRoot 'Sync-CockpitBridge.ps1')
 $workerFile = Join-Path $PSScriptRoot 'ipv4_worker.py'
 $agyFile = Join-Path $env:USERPROFILE '.gemini\bin\agy.exe'
 $codeFile = (Get-Command code.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -20,13 +26,39 @@ $desktopFile = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe
 if ($Target -eq 'VSCode' -and (Get-Process -Name Code -ErrorAction SilentlyContinue)) {
     throw 'Save your work and close all VS Code windows before using this entry.'
 }
-if ($Target -eq 'Desktop' -and (Get-Process -Name Antigravity -ErrorAction SilentlyContinue)) {
-    throw 'Close Antigravity before using this entry.'
+if ($Target -eq 'Desktop') {
+    # Electron also hosts the SDK's standalone Node loader under the GUI exe name.
+    $running = @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" -ErrorAction Stop | Where-Object {
+        $_.CommandLine -notmatch '(?i)(?:^|\s)"?--import=file:///[^"\r\n]*[/\\]sidecar_sdk[/\\]register_loader\.js"?\s+"?main\.mjs"?(?:\s|$)'
+    })
+    if ($running.Count) {
+        # Only reuse a window started by our still-live launcher with its own active bridge.
+        foreach ($proc in $running) {
+            if ($proc.ExecutablePath -ne $desktopFile -or !$proc.CommandLine -or $proc.CommandLine -match '(?:^|\s)--type=') { continue }
+            $gui = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+            if (!$gui -or !$gui.MainWindowHandle) { continue }
+            foreach ($readyPath in @(Get-ChildItem -Path (Join-Path $PSScriptRoot '.runtime\launch-*\ready.json') -ErrorAction SilentlyContinue)) {
+                try {
+                    $st = Get-Content -LiteralPath $readyPath.FullName -Raw | ConvertFrom-Json
+                    if ($st.state -ne 'active') { continue }
+                    $wp = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$st.worker_pid)
+                    if (!$wp -or $wp.ParentProcessId -ne $proc.ParentProcessId -or !$wp.CommandLine -or !$wp.CommandLine.Contains($workerFile) -or !$wp.CommandLine.Contains($readyPath.FullName)) { continue }
+                    $listen = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $st.port -OwningProcess $wp.ProcessId -ErrorAction Stop
+                    if ($listen -and (New-Object -ComObject WScript.Shell).AppActivate([int]$proc.ProcessId)) {
+                        Write-Host 'Existing Antigravity window and verified bridge are active.'
+                        return
+                    }
+                } catch { continue }
+            }
+        }
+        throw 'Close Antigravity before using this entry.'
+    }
 }
 if ($Target -eq 'ResumeVSCode' -and -not (Get-Process -Name Code -ErrorAction SilentlyContinue)) {
     throw 'There is no VS Code session to resume.'
 }
-$pythonFile = (Get-Command python -ErrorAction Stop).Source
+$pythonFile=Join-Path $PSScriptRoot 'runtime\python.exe'
+if(!(Test-Path -LiteralPath $pythonFile -PathType Leaf)){$pythonFile = (Get-Command python -ErrorAction Stop).Source}
 $runFolder = Join-Path $PSScriptRoot ('.runtime\launch-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runFolder -Force | Out-Null
 $readyFile = Join-Path $runFolder 'ready.json'
@@ -64,6 +96,7 @@ try {
     }
     if (-not $ready) { throw 'IPv4 verification timed out. Application was not started.' }
     $proxyUrl = 'http://127.0.0.1:' + $status.port
+    if ($Target -ne 'Models') { Sync-CockpitBridge $status $worker.Id $pythonFile }
     foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')) {
         [Environment]::SetEnvironmentVariable($name, $proxyUrl, 'Process')
     }

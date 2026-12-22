@@ -1,9 +1,10 @@
-"""IPv4-only CONNECT bridge. All outbound sockets go to a loopback proxy.
+﻿"""IPv4-only CONNECT bridge. All outbound sockets go to a loopback proxy.
 
 No application TLS interception, request replay, direct or IPv6 fallback.
-The DNS bootstrap name dns.google is resolved by the pinned remote proxy.
+DNS queries travel as HTTPS requests through the pinned upstream.
 """
 import concurrent.futures
+from contextlib import contextmanager
 import http.client
 import ipaddress
 import json
@@ -23,37 +24,66 @@ def public_ipv4(value):
         ip = ipaddress.ip_address(value)
     except ValueError as exc:
         raise OSError('Expected an IPv4 literal') from exc
-    if ip.version != 4 or not ip.is_global:
+    if ip.version != 4 or not ip.is_global or ip.is_multicast:
         raise OSError('IPv6 and non-public destinations are prohibited')
     return str(ip)
 
 
 def connect_ipv4(port, ip, target_port):
-    return base.upstream_connect(port, public_ipv4(ip), target_port)
+    target = public_ipv4(ip)
+    if callable(port):
+        return port(target, target_port)
+    return base.upstream_connect(port, target, target_port)
+
+
+class TransientDNSError(OSError):
+    """A DNS service temporarily cannot answer."""
 
 
 class Resolver:
     def __init__(self, upstream_port):
         self.port = upstream_port
         self.cache = {}
+        self.pending = {}
         self.lock = threading.Lock()
 
     def query(self, host):
-        conn = http.client.HTTPSConnection('127.0.0.1', self.port, timeout=12,
-                                           context=ssl.create_default_context())
-        conn.set_tunnel('dns.google', 443)
-        try:
-            conn.request('GET', '/resolve?' + urlencode({'name': host, 'type': 'A'}),
-                         headers={'Accept': 'application/dns-json'})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise OSError('Proxied DNS failed')
-            payload = response.read(1048577)
-            if len(payload) > 1048576:
-                raise OSError('DNS response too large')
-            document = json.loads(payload)
-        finally:
-            conn.close()
+        # Retry only the idempotent DNS GET, never application traffic. Each
+        # attempt creates a fresh TLS tunnel via the same pinned proxy.
+        endpoints = (('1.1.1.1', 'cloudflare-dns.com', '/dns-query'),
+                     ('8.8.8.8', 'dns.google', '/resolve'),
+                     ('1.0.0.1', 'cloudflare-dns.com', '/dns-query'))
+        failures = []
+        for attempt, (ip, endpoint, path) in enumerate(endpoints):
+            try:
+                return self._query_once(host, ip, endpoint, path)
+            except (ssl.SSLEOFError, ConnectionResetError, ConnectionAbortedError,
+                    BrokenPipeError, TimeoutError, http.client.RemoteDisconnected, TransientDNSError) as exc:
+                failures.append(f'{endpoint}: {type(exc).__name__}')
+                if attempt + 1 == len(endpoints):
+                    raise OSError(f'Proxied DNS for {host} failed (' + ', '.join(failures) + ')') from exc
+                time.sleep(0.5 * (2 ** attempt))
+
+    def _query_once(self, host, ip, endpoint, path):
+        # CONNECT takes a literal IPv4; TLS and HTTP authenticate the provider name.
+        with connect_ipv4(self.port, ip, 443) as raw:
+            raw.settimeout(12)
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=endpoint) as tls:
+                query = urlencode({'name': host, 'type': 'A'})
+                tls.sendall((f'GET {path}?{query} HTTP/1.1\r\nHost: {endpoint}\r\n'
+                             'Accept: application/dns-json\r\nConnection: close\r\n\r\n').encode('ascii'))
+                with http.client.HTTPResponse(tls) as response:
+                    response.begin()
+                    if response.status == 429 or 500 <= response.status < 600:
+                        raise TransientDNSError(f'DNS service returned HTTP {response.status}')
+                    if response.status != 200:
+                        raise OSError('Proxied DNS failed')
+                    payload = response.read(1048577)
+        if len(payload) > 1048576:
+            raise OSError('DNS response too large')
+        document = json.loads(payload)
+        if document.get('Status') == 2:
+            raise TransientDNSError('DNS service returned SERVFAIL')
         if document.get('Status') != 0:
             raise OSError('DNS response reported failure')
         records = [a for a in document.get('Answer', []) if a.get('type') == 1]
@@ -89,7 +119,14 @@ class Resolver:
             cached = self.cache.get(key)
             if cached and cached[0] > time.monotonic():
                 return list(cached[1])
-            started = time.monotonic()
+            pending = self.pending.get(key)
+            owner = pending is None
+            if owner:
+                self.pending[key] = pending = concurrent.futures.Future()
+        if not owner:
+            return list(pending.result())
+        started = time.monotonic()
+        try:
             ips, ttl = self.query(host)
             if host == 'googleapis.com' or host.endswith('.googleapis.com'):
                 if port != 443:
@@ -99,8 +136,16 @@ class Resolver:
                 ips = [ip for ip, ok in zip(ips, checks) if ok]
             if not ips:
                 raise OSError('No healthy IPv4 target; refusing fallback')
-            self.cache[key] = (started + ttl, tuple(ips))
+            with self.lock:
+                self.cache[key] = (started + ttl, tuple(ips))
+            pending.set_result(tuple(ips))
             return ips
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self.pending.pop(key)
 
     def invalidate(self, host, port):
         with self.lock:
@@ -144,14 +189,22 @@ def https_get(resolver, host, path='/'):
     raise OSError('IPv4 check failed') from last
 
 
-def check_exit(resolver, expected):
-    first = https_get(resolver, 'api64.ipify.org')
-    if first.strip() != expected:
+def get_observed(resolver, expected=None):
+    first = https_get(resolver, 'api64.ipify.org').strip()
+    try:
+        first = public_ipv4(first)
+    except OSError as exc:
+        raise ExitMismatch('First exit service did not return a public IPv4 address') from exc
+    if expected is not None and first != expected:
         raise ExitMismatch('First exit service returned an unexpected address')
     trace = https_get(resolver, 'www.cloudflare.com', '/cdn-cgi/trace')
     second = next((line[3:] for line in trace.splitlines() if line.startswith('ip=')), '')
-    require_exit(expected, [first, second])
+    require_exit(first, [first, second])
     return [first, second]
+
+
+def check_exit(resolver, expected):
+    return get_observed(resolver, expected)
 
 
 class Server(base.Server):
@@ -161,26 +214,60 @@ class Server(base.Server):
         self.resolver = Resolver(upstream_port)
         self.slots = threading.BoundedSemaphore(64)
         self.active = set()
-        self.active_lock = threading.Lock()
-        self.verified_at = 0
+        self.active_lock = threading.RLock()
+        self.handshakes_done = threading.Condition(self.active_lock)
+        self.inflight = 0
+        self.verified_at = float('-inf')
         self.failed = False
         self.paused = False
 
     def valid(self):
-        return not self.paused and self.tunnels_valid()
+        with self.active_lock:
+            return not self.paused and self.tunnels_valid()
 
     def tunnels_valid(self):
-        return not self.failed and time.monotonic() - self.verified_at < 150
+        with self.active_lock:
+            return not self.failed and time.monotonic() - self.verified_at < 150
+
+    @contextmanager
+    def handshake(self):
+        with self.handshakes_done:
+            if not self.valid():
+                raise OSError('Exit not verified')
+            self.inflight += 1
+        try:
+            yield
+        finally:
+            with self.handshakes_done:
+                self.inflight -= 1
+                if not self.inflight:
+                    self.handshakes_done.notify_all()
+
+    def pause_for_repin(self):
+        with self.handshakes_done:
+            self.paused = True
+            self.close_tunnels()
+            self.handshakes_done.wait_for(lambda: self.inflight == 0)
+
+    def activate(self):
+        with self.active_lock:
+            self.verified_at = time.monotonic()
+            self.failed = False
+            self.paused = False
 
     def close_tunnels(self):
-        self.failed = True
         with self.active_lock:
-            for sock in list(self.active):
+            self.failed = True
+            while self.active:
+                sock = self.active.pop()
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                sock.close()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 class ExitMonitor:
@@ -200,7 +287,8 @@ class ExitMonitor:
             require_exit(self.expected, observed)
         except (OSError, ValueError, http.client.HTTPException) as exc:
             self.failures += 1
-            self.server.paused = True
+            with self.server.active_lock:
+                self.server.paused = True
             # Existing TCP tunnels cannot change their source address mid-connection.
             # Keep them only within the existing 150-second verification window.
             if isinstance(exc, ExitMismatch) or not self.server.tunnels_valid():
@@ -208,10 +296,7 @@ class ExitMonitor:
             delay = min(30, 5 * (2 ** min(self.failures - 1, 3)))
             self.next_check = time.monotonic() + delay
             return {'state': 'paused', 'reason': str(exc), 'retry_seconds': delay}
-        with self.server.active_lock:
-            self.server.verified_at = time.monotonic()
-            self.server.failed = False
-            self.server.paused = False
+        self.server.activate()
         recovered = self.failures > 0
         self.failures = 0
         self.next_check = self.server.verified_at + 45
@@ -227,27 +312,26 @@ class Handler(base.socketserver.BaseRequestHandler):
         self.request.settimeout(15)
         try:
             head = base.read_head(self.request)
-            if not self.server.valid():
-                raise OSError('Exit not verified')
             method, authority, version = head.split(b'\r\n', 1)[0].decode('ascii').split()
             if method != 'CONNECT':
                 raise OSError('CONNECT only')
             host, port = base.parse_authority(authority)
-            candidates = self.server.resolver.addresses(host, port)
-            random.shuffle(candidates)
-            for ip in candidates:
-                try:
-                    upstream = connect_ipv4(self.server.upstream_port, ip, port)
-                    break
-                except OSError:
-                    continue
-            if upstream is None:
-                self.server.resolver.invalidate(host, port)
-                raise OSError('All IPv4 connections failed')
-            with self.server.active_lock:
-                if not self.server.valid():
-                    raise OSError('Exit verification expired')
-                self.server.active.update((self.request, upstream))
+            with self.server.handshake():
+                candidates = self.server.resolver.addresses(host, port)
+                random.shuffle(candidates)
+                for ip in candidates:
+                    try:
+                        upstream = connect_ipv4(self.server.upstream_port, ip, port)
+                        break
+                    except OSError:
+                        continue
+                if upstream is None:
+                    self.server.resolver.invalidate(host, port)
+                    raise OSError('All IPv4 connections failed')
+                with self.server.active_lock:
+                    if not self.server.valid():
+                        raise OSError('Exit verification expired')
+                    self.server.active.update((self.request, upstream))
             self.request.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
             established = True
             self.request.settimeout(None)

@@ -1,284 +1,423 @@
-"""Own a pinned Mihomo child and an IPv4-only bridge for one app session."""
+﻿"""Supervise a verified IPv4 bridge using the active local proxy."""
 import argparse
 import ctypes
 from ctypes import wintypes
-import ipaddress
-import shutil
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import http.client
 import json
+import msvcrt
 import os
 from pathlib import Path
 import re
-import socket
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
 
-from ipv4_proxy import Server, check_exit, ExitMonitor, https_get, public_ipv4
+from ipv4_proxy import Server, Resolver, ExitMismatch, ExitMonitor, check_exit, get_observed, public_ipv4
+import auto_proxy
 
 ROOT = Path(__file__).resolve().parent
+NETWORK_ERRORS = (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError)
 
 
 def log(message):
-    print(datetime.now(timezone.utc).isoformat(timespec='seconds') + ' ' + message, flush=True)
+    print(datetime.now(timezone.utc).isoformat(timespec='seconds'), message, flush=True)
 
 
-class Job:
-    """Windows closes the proxy child even if this supervisor is killed."""
-    def __init__(self):
-        self.k = ctypes.WinDLL('kernel32', use_last_error=True)
-        self.k.CreateJobObjectW.restype = wintypes.HANDLE
-        self.k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        self.k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        self.k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        self.k.CloseHandle.argtypes = [wintypes.HANDLE]
-        class Basic(ctypes.Structure):
-            _fields_ = [('per_process', ctypes.c_int64), ('per_job', ctypes.c_int64),
-                        ('flags', wintypes.DWORD), ('min_working', ctypes.c_size_t),
-                        ('max_working', ctypes.c_size_t), ('active', wintypes.DWORD),
-                        ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD),
-                        ('scheduling', wintypes.DWORD)]
-        class IO(ctypes.Structure):
-            _fields_ = [(name, ctypes.c_uint64) for name in ['ro', 'wo', 'oo', 'rt', 'wt', 'ot']]
-        class Extended(ctypes.Structure):
-            _fields_ = [('basic', Basic), ('io', IO), ('process_memory', ctypes.c_size_t),
-                        ('job_memory', ctypes.c_size_t), ('peak_process', ctypes.c_size_t),
-                        ('peak_job', ctypes.c_size_t)]
-        self.handle = self.k.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        limits = Extended()
-        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not self.k.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-            self.close()
-            raise ctypes.WinError(ctypes.get_last_error())
-
-    def assign(self, process):
-        if not self.k.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(process._handle))):
-            raise ctypes.WinError(ctypes.get_last_error())
-
-    def close(self):
-        if self.handle:
-            self.k.CloseHandle(self.handle)
-            self.handle = None
-
-
-def parent_alive(pid):
-    if not pid:
-        return True
-    k = ctypes.WinDLL('kernel32', use_last_error=True)
-    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k.OpenProcess.restype = wintypes.HANDLE
-    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = k.OpenProcess(0x100000, False, pid)
-    if not handle:
-        return False
+def save_json(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        json.dump(value, f, ensure_ascii=False)
     try:
-        return k.WaitForSingleObject(handle, 0) == 258
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(.05)
     finally:
-        k.CloseHandle(handle)
+        tmp.unlink(missing_ok=True)
 
 
-def pinned_block(policy):
-    cfg = Path(os.environ['APPDATA']) / 'io.github.clash-verge-rev.clash-verge-rev' / 'clash-verge.yaml'
-    text = cfg.read_text(encoding='utf-8')
-    section = text.split('\nproxies:\n', 1)[1].split('\nproxy-groups:', 1)[0]
-    blocks = re.split(r'(?m)(?=^- name:)', section)
-    found = [b for b in blocks if b.splitlines() and b.splitlines()[0].removeprefix('- name:').strip() == policy['node']]
-    if len(found) != 1:
-        raise OSError('Selected node must be an inline Clash node.')
-    block = found[0]
-    if re.search(r'(?m)^  (dialer-proxy|interface-name):', block):
-        raise OSError('Chained or interface-bound nodes are not supported.')
-    endpoint = re.search(r'(?m)^  server: (.+)$', block)
-    if not endpoint:
-        raise OSError('Node endpoint is missing.')
-    host = endpoint[1].strip().strip("'\"")
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
-    if ip is not None:
-        if ip.version != 4:
-            raise OSError('IPv6 node endpoints are prohibited.')
-        return block, 'dns:\n  enable: false\n'
-    if not re.fullmatch(r'(?i)[a-z0-9-]+(?:\.[a-z0-9-]+)+', host):
-        raise OSError('Invalid node hostname.')
-    try:
-        import yaml
-    except ImportError:
-        raise OSError('Domain nodes require PyYAML in the launcher Python.')
-    live = yaml.safe_load(text)
-    group = next((g for g in live.get('proxy-groups', []) if g['name']=='DNS-BOOT-IP'), {})
-    members = group.get('proxies', [])
-    boot = next((n for n in live['proxies'] if len(members)==1 and n['name']==members[0]), None)
-    if not boot or boot.get('type') not in ('vless','vmess','trojan','ss') or any(k in boot for k in ('dialer-proxy','interface-name')):
-        raise OSError('No supported independent DNS bootstrap node; no direct fallback.')
-    public_ipv4(str(boot['server']))
-    boot = dict(boot, name='AG-DNS-BOOT')
-    if policy['node']==boot['name']:
-        raise OSError('Bootstrap name conflict.')
-    urls = live.get('dns', {}).get('proxy-server-nameserver', [])
-    allowed = ['https://1.1.1.1/dns-query#DNS-BOOT-IP','https://8.8.8.8/dns-query#DNS-BOOT-IP']
-    if not urls or any(u not in allowed for u in urls):
-        raise OSError('Unsupported bootstrap DNS route; no direct fallback.')
-    via = [u.replace('#DNS-BOOT-IP','#AG-DNS-BOOT') for u in urls]
-    dns = {'enable':True, 'ipv6':False, 'nameserver':via, 'proxy-server-nameserver':via, 'fallback':[]}
-    return block.rstrip()+'\n- '+json.dumps(boot,ensure_ascii=False), 'dns: '+json.dumps(dns)+'\n'
+@contextmanager
+def reserve_slot():
+    location = Path(os.environ['LOCALAPPDATA']) / 'AntigravityIPv4' / 'slots'
+    location.mkdir(parents=True, exist_ok=True)
+    for slot in range(1, 4):
+        with (location / f'{slot}.lock').open('a+b') as f:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                continue
+            try:
+                yield str(slot)
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+    raise OSError('All three app sessions are in use. Reuse an existing assisted window.')
 
 
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--ready-file', required=True)
-    parser.add_argument('--stop-file', required=True)
-    parser.add_argument('--parent-pid', type=int, default=0)
-    parser.add_argument('--listen-port', type=int, default=0)
-    parser.add_argument('--code-cmd')
-    args = parser.parse_args()
-    ready = Path(args.ready_file)
-    stop = Path(args.stop_file)
-    policy = json.loads((ROOT / 'ipv4-policy.json').read_text(encoding='utf-8'))
+def controller(code_cmd):
     runner = shutil.which('node')
     env = os.environ.copy()
     if not runner:
-        cmd = args.code_cmd or shutil.which('code.cmd')
-        if not cmd:
-            raise OSError('Install Node.js or put the VS Code bin directory on PATH.')
-        executable = Path(cmd).parent.parent / 'Code.exe'
-        if not executable.is_file():
-            raise OSError('Code.exe missing next to the detected VS Code bin directory.')
-        runner = str(executable)
+        cmd = code_cmd or shutil.which('code.cmd')
+        if not cmd or not (Path(cmd).parent.parent / 'Code.exe').is_file():
+            raise OSError('Cannot find Node.js or the VS Code Node runtime.')
+        runner = str(Path(cmd).parent.parent / 'Code.exe')
         env['ELECTRON_RUN_AS_NODE'] = '1'
-    log('Node runtime: ' + runner)
-    probe = subprocess.run([runner, str(ROOT / 'selected-node.cjs')], env=env,
-                           capture_output=True, timeout=20)
-    if probe.returncode:
-        detail = probe.stderr.decode('utf-8', 'replace').strip()
-        if 'no unique pipe' in detail or 'ENOENT' in detail:
-            log('Clash controller unavailable: open Clash Verge and wait for its Mihomo core. SkyVPN alone is not supported.')
-        elif detail in ('Use system proxy mode with TUN off.', 'Select a single proxy node.', 'Select a proxy in Clash first.', 'No identifiable default rule group.', 'Clash timeout', 'Clash controller unavailable'):
-            log(detail)
-        else:
-            log('Failed to read the selected node from Clash Verge (controller or configuration error).')
-        return 1
-    selection = probe.stdout
-    selected = json.loads(selection)['node']
-    policy['node'] = selected
-    # Locate the installed core next to the active GUI, including custom installation paths.
-    gui = subprocess.check_output(['powershell.exe','-NoProfile','-Command',
-        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-Process clash-verge -ErrorAction Stop | Select-Object -First 1).Path"],
-        timeout=10).decode('utf-8').strip()
-    core = Path(gui).with_name('verge-mihomo.exe')
-    if not core.is_file():
-        raise OSError('Clash Verge core not found beside the running GUI.')
-    policy['mihomo'] = str(core)
-    block, dns_config = pinned_block(policy)
-    runtime_root = ROOT / '.runtime'
-    runtime_root.mkdir(exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix='node-', dir=runtime_root))
-    assert folder.resolve().is_relative_to(runtime_root.resolve())
-    backend_port = free_port()
-    config = folder / 'config.yaml'
-    process = None
-    server = None
-    job = None
-    serving = False
+
+    def request(*args):
+        timeout = 45 if args and args[0] in ('--healthy', '--healthy-us', '--healthy-jp', '--healthy-shared') else 15
+        p = subprocess.run([runner, str(ROOT / 'selected-node.cjs'), *args], capture_output=True,
+                           env=env, timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        if p.returncode:
+            raise OSError(p.stderr.decode('utf-8', 'replace').strip()[:280] or 'Clash controller unavailable')
+        return json.loads(p.stdout)
+    return request
+
+
+def listener_owner(port, mixed):
+    # The Windows owner-PID table matches both loopback endpoints to the same core.
+    import socket
+    table = ctypes.WinDLL('iphlpapi').GetExtendedTcpTable
+    size = wintypes.DWORD(0)
+    for _ in range(4):
+        buf = ctypes.create_string_buffer(size.value or 4)
+        rc = table(buf, ctypes.byref(size), False, socket.AF_INET, 3, 0)
+        if rc == 122:
+            continue
+        if rc:
+            raise ctypes.WinError(rc)
+        data = buf.raw
+        import struct
+        owners = {}
+        for row in struct.iter_unpack('<6I', data[4:4 + 24 * struct.unpack_from('<I', data)[0]]):
+            local = socket.ntohs(row[2] & 65535)
+            if row[1] == 0x0100007f or (local == mixed and row[1] == 0):
+                owners[local] = row[5]
+        if not owners.get(port) or owners[port] != owners.get(mixed):
+            raise OSError('Private loopback listener is missing or belongs to another process.')
+        return owners[port]
+    raise OSError('Could not verify Clash listener ownership.')
+
+
+class ExitDeclined(Exception):
+    """The user explicitly declined to remember a new exit."""
+
+
+def confirm_exit(node, candidate, previous):
+    message = f"当前节点：{node}\n两个独立服务核实的 IPv4：{candidate}\n上次认可的出口：{previous or '尚未设置'}\n\n是否保存新的出口？"
+    if ctypes.windll.user32.MessageBoxW(None, message, '确认新的代理出口', 0x124) != 6:
+        raise ExitDeclined('New exit declined.')
+    save_json(ROOT / 'ipv4-policy.json', {'expected_ipv4': candidate})
+
+
+def app_region(name):
+    match = re.match(r'^(us|jp)[.-]', name, re.I) if isinstance(name, str) else None
+    return match.group(1).lower() if match else None
+
+
+def app_candidates(call, slot, selected=None, failed=None):
+    """Try the current selection first within its region at startup only."""
+    tried = {failed}
+    for region in ('us', 'jp'):
+        if app_region(selected) == region and selected not in tried:
+            tried.add(selected)
+            yield selected, True
+        try:
+            candidates = call('--healthy-' + region, slot)['candidates']
+        except NETWORK_ERRORS as exc:
+            log(f'{region.upper()} candidate discovery unavailable: {exc}')
+            continue
+        for name in candidates:
+            if app_region(name) == region and name not in tried:
+                tried.add(name)
+                yield name, False
+
+
+def refresh_request(ready):
+    file = ready.with_name('refresh')
     try:
-        config.write_text(
-            f'mixed-port: {backend_port}\n'
-            'allow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: silent\n'
-            'ipv6: false\n' + dns_config + 'tun:\n  enable: false\nsniffer:\n  enable: false\nproxies:\n'
-            + block + '\nrules:\n  - ' + json.dumps('MATCH,' + policy['node'], ensure_ascii=False) + '\n',
-            encoding='utf-8')
-        job = Job()
-        process = subprocess.Popen([policy['mihomo'], '-d', str(folder), '-f', str(config)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-        job.assign(process)
-        for _ in range(100):
-            if process.poll() is not None:
-                raise OSError('Pinned proxy failed to start')
-            with socket.socket() as sock:
-                if sock.connect_ex(('127.0.0.1', backend_port)) == 0:
-                    break
-            time.sleep(.1)
+        token = file.read_text(encoding='ascii').strip()
+        file.unlink()
+        return token if re.fullmatch('[0-9a-f]{32}', token) else None
+    except FileNotFoundError:
+        return None
+
+
+def serve_local(args, source, stopping):
+    proxy = auto_proxy.LocalProxy(source, listener_owner)
+    config = json.loads((ROOT / 'ipv4-policy.json').read_bytes())['expected_ipv4']
+    expected = public_ipv4(config) if config is not None else None
+    ready = Path(args.ready_file)
+    label = f'{proxy.kind} · {proxy.port}'
+    log('Checking local proxy ' + label)
+    server = Server(('127.0.0.1', args.listen_port), proxy)
+    server.paused = True
+    started = False
+    token = None
+
+    def write(state, observed=None, reason=None):
+        save_json(ready, {'port': server.server_address[1], 'worker_pid': os.getpid(),
+                          'backend_pid': proxy.owner, 'expected_ipv4': expected, 'state': state,
+                          'node': label, 'observed': observed or [], 'last_error': reason,
+                          'refresh': token, 'last_check': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+
+    def google(resolver):
+        name = 'daily-cloudcode-pa.googleapis.com'
+        resolver.invalidate(name, 443)
+        resolver.addresses(name, 443)
+
+    def probe(resolver, fixed):
+        owner = proxy.check()
+        if owner != proxy.owner:
+            server.pause_for_repin()
+            proxy.owner = owner
+        observed = check_exit(resolver, fixed)
+        google(resolver)
+        proxy.validate()
+        return observed
+
+    try:
+        observed = get_observed(server.resolver)
+        google(server.resolver)
+        proxy.validate()
+        if stopping():
+            return
+        if observed[0] != expected:
+            confirm_exit(label, observed[0], expected)
+            expected = observed[0]
+            proxy.validate()
+            observed = probe(server.resolver, expected)
+        if stopping():
+            return
+        server.activate()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        started = True
+        monitor = ExitMonitor(server, expected, probe)
+        write('active', observed)
+        log('READY verified IPv4 exit ' + expected)
+        while not stopping():
+            request = refresh_request(ready)
+            if request:
+                token = request
+            if not server.paused and not request:
+                try:
+                    proxy.validate()
+                except OSError:
+                    server.pause_for_repin()
+                    write('paused', reason='Local proxy changed')
+                    monitor.next_check = 0
+            result = monitor.poll(force=bool(request))
+            if result:
+                write(result['state'], result.get('observed'), result.get('reason'))
+                if result['state'] == 'paused':
+                    log('PAUSED: ' + result['reason'])
+                elif request or result.get('recovered'):
+                    log('RECHECK verified IPv4 exit ' + expected)
+            time.sleep(.6)
+    finally:
+        server.paused = True
+        server.close_tunnels()
+        if started:
+            server.shutdown()
+        server.server_close()
+        ready.unlink(missing_ok=True)
+
+
+def use_dedicated(args, source):
+    # Only use the optional integration when the corresponding core owns
+    # both listeners. Never change the proxy source on a failed exit check.
+    hint = Path(os.environ.get('APPDATA', '')) / 'io.github.clash-verge-rev.clash-verge-rev' / 'clash-verge.yaml'
+    try:
+        if not hint.is_file() or b'AG-PIN-1' not in hint.read_bytes():
+            return False
+        routes = controller(args.code_cmd)('--routes', '1')
+        mixed = routes['mixedPort']
+        if source and source[1] != mixed:
+            return False
+        listener_owner(routes['port'], mixed)
+        return bool(app_region(routes['node']) and routes.get('candidates'))
+    except NETWORK_ERRORS + (KeyError, TypeError):
+        return False
+
+
+def serve(args, slot, stopping):
+    call = controller(args.code_cmd)
+    routes = call('--routes', slot)
+    port = routes['port']
+    owner = listener_owner(port, routes['mixedPort'])
+    configured = json.loads((ROOT / 'ipv4-policy.json').read_bytes())['expected_ipv4']
+    expected = public_ipv4(configured) if configured is not None else None
+    selected = routes['node']
+    if expected is None and not app_region(selected):
+        raise ExitDeclined('First setup requires a manually selected US or JP node.')
+    ready = Path(args.ready_file)
+    server = Server(('127.0.0.1', args.listen_port), port)
+    server.paused = True
+    serving = False
+    node = None
+    token = None
+
+    def write(state, observed=None, reason=None):
+        save_json(ready, {'port': server.server_address[1], 'worker_pid': os.getpid(),
+                          'backend_pid': owner, 'expected_ipv4': expected, 'state': state, 'node': node,
+                          'slot': int(slot), 'refresh': token, 'observed': observed or [], 'last_error': reason,
+                          'last_check': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+
+    def verify(candidate, *, initial=False):
+        nonlocal expected, owner
+        if app_region(candidate) is None:
+            raise OSError('Antigravity requires a US or JP node.')
+        call('--pin', slot, candidate)
+        view = call('--routes', slot)
+        if view['pinned'] != candidate:
+            raise OSError('Clash slot changed during pin.')
+        owner = listener_owner(port, view['mixedPort'])
+        resolver = Resolver(port)
+        can_confirm = (initial and candidate == selected == view['node']
+                       and view['chain'] == routes['chain']
+                       and all(g in ('GLOBAL', 'DNS-OUT', '常用线路') for g in view['chain']))
+        if expected is None and not can_confirm:
+            raise ExitDeclined('First setup requires a manually selected US or JP node. Confirm the IPv4 exit first.')
+        observed = get_observed(resolver) if can_confirm else check_exit(resolver, expected)
+        resolver.addresses('daily-cloudcode-pa.googleapis.com', 443)
+        final = call('--routes', slot)
+        if final['pinned'] != candidate or listener_owner(port, final['mixedPort']) != owner:
+            raise OSError('Clash slot changed during verification.')
+        if can_confirm and observed[0] != expected:
+            if final['node'] != candidate or final['chain'] != view['chain']:
+                raise OSError('Manual selection changed during exit verification.')
+            confirm_exit(candidate, observed[0], expected)
+            expected = observed[0]
+        server.resolver = resolver
+        return observed
+
+    def find_verified(*, selected_node=None, failed=None):
+        for candidate, initial in app_candidates(call, slot, selected_node, failed):
+            if stopping():
+                raise InterruptedError('Launcher closed.')
+            try:
+                observed = verify(candidate, initial=initial)
+            except NETWORK_ERRORS as exc:
+                log(f'Skipped {candidate}: {exc}')
+                continue
+            return candidate, observed
+        raise OSError('No reachable US or JP candidate verified with the approved IPv4 exit.')
+
+    try:
+        log('Checking US routes first, then Japan, through the private Clash slot.')
+        if expected is None:
+            node, observed = selected, verify(selected, initial=True)
         else:
-            raise OSError('Pinned proxy startup timeout')
-        server = Server(('127.0.0.1', args.listen_port), backend_port)
-        candidate = public_ipv4(https_get(server.resolver, 'api64.ipify.org').strip())
-        observed = check_exit(server.resolver, candidate)
-        if candidate != policy['expected_ipv4']:
-            message = f"当前 Clash 节点：{selected}\n已核验 IPv4 出口：{candidate}\n上次认可的出口：{policy['expected_ipv4']}\n\n是否使用并记住新出口？"
-            if ctypes.windll.user32.MessageBoxW(None, message, '确认新的代理出口', 0x124) != 6:
-                raise OSError('New exit was not accepted.')
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ROOT, delete=False) as saved:
-                json.dump({'expected_ipv4':candidate}, saved)
-            os.replace(saved.name, ROOT / 'ipv4-policy.json')
-        policy['expected_ipv4'] = candidate
-        server.verified_at = time.monotonic()
-        # Warm the affected endpoint, so application startup does not pay the first scan.
-        server.resolver.addresses('daily-cloudcode-pa.googleapis.com', 443)
+            node, observed = find_verified(selected_node=selected)
+        if stopping():
+            return
+        server.activate()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         serving = True
-        status = {'port': server.server_address[1], 'expected_ipv4': policy['expected_ipv4'],
-                  'observed': observed, 'backend_pid': process.pid, 'worker_pid': os.getpid(), 'state': 'active'}
-        ready.write_text(json.dumps(status), encoding='utf-8')
-        log('READY IPv4 exit verified: ' + policy['expected_ipv4'])
-        monitor = ExitMonitor(server, policy['expected_ipv4'])
-        while not stop.exists() and parent_alive(args.parent_pid):
-            if process.poll() is not None:
-                raise OSError('Pinned proxy stopped; no fallback')
-            report = monitor.poll()
-            if report:
-                status['state'] = report['state']
-                status['last_check'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
-                status['last_error'] = report.get('reason')
-                ready.write_text(json.dumps(status), encoding='utf-8')
-                if report['state'] == 'paused':
-                    log('PAUSED new connections; retry in ' + str(report['retry_seconds']) + 's: ' + report['reason'])
-                else:
-                    log(('RECOVERED' if report['recovered'] else 'RECHECK') + ' IPv4 exit verified: ' + policy['expected_ipv4'])
-            time.sleep(.5)
-        return 0
-    except Exception as exc:
-        # Exception messages do not include the node configuration or credentials.
-        log('STOPPED: ' + str(exc))
-        return 1
-    finally:
-        if server:
-            server.close_tunnels()
-            if serving:
-                server.shutdown()
-            server.server_close()
-        if process and process.poll() is None:
-            process.terminate()
+        write('active', observed)
+        log(f'READY IPv4 exit verified: {expected} via {node}')
+        next_check = time.monotonic() + 45
+        failures = 0
+        while not stopping():
+            request = refresh_request(ready)
+            if request:
+                token = request
+            if not request and time.monotonic() < next_check:
+                time.sleep(.5)
+                continue
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        if job:
-            job.close()
+                view = call('--routes', slot)
+                if view['pinned'] != node or listener_owner(port, view['mixedPort']) != owner:
+                    server.pause_for_repin()
+                    observed = verify(node)
+                else:
+                    observed = check_exit(server.resolver, expected)
+                    if request:
+                        host = 'daily-cloudcode-pa.googleapis.com'
+                        server.resolver.invalidate(host, 443)
+                        server.resolver.addresses(host, 443)
+            except NETWORK_ERRORS as exc:
+                failures += 1
+                server.paused = True
+                if isinstance(exc, ExitMismatch) or not server.tunnels_valid():
+                    server.close_tunnels()
+                write('paused', reason=str(exc))
+                log(f'PAUSED: {exc}')
+                if failures < 2:
+                    next_check = time.monotonic() + 4
+                    continue
+                server.pause_for_repin()
+                try:
+                    node, observed = find_verified(failed=node)
+                except NETWORK_ERRORS as recovery:
+                    log(f'Retrying same-exit recovery: {recovery}')
+                    next_check = time.monotonic() + 15
+                    continue
+            server.activate()
+            write('active', observed)
+            log(('RECOVERED' if failures else 'RECHECK') + f' IPv4 exit verified: {expected} via {node}')
+            failures = 0
+            next_check = time.monotonic() + 45
+    finally:
+        server.paused = True
+        server.close_tunnels()
+        if serving:
+            server.shutdown()
+        server.server_close()
         ready.unlink(missing_ok=True)
-        for file in folder.iterdir():
-            if file.is_file():
-                file.unlink()
-        folder.rmdir()
+        try:
+            call('--release', slot)
+        except NETWORK_ERRORS:
+            log('Slot release unavailable; next owner must re-pin and verify before use.')
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--ready-file', required=True)
+    p.add_argument('--stop-file', required=True)
+    p.add_argument('--parent-pid', type=int, required=True)
+    p.add_argument('--listen-port', type=int, default=0)
+    p.add_argument('--code-cmd')
+    args = p.parse_args()
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    parent = kernel.OpenProcess(0x100000, False, args.parent_pid)
+    if not parent:
+        raise OSError('Launcher parent is unavailable.')
+    stop = Path(args.stop_file)
+    def stopping():
+        return stop.exists() or kernel.WaitForSingleObject(parent, 0) != 258
+    try:
+        source = auto_proxy.configured()
+        if use_dedicated(args, source):
+            with reserve_slot() as slot:
+                serve(args, slot, stopping)
+        elif source:
+            serve_local(args, source, stopping)
+        else:
+            raise OSError('No enabled local system proxy')
+    finally:
+        kernel.CloseHandle(parent)
 
 
 if __name__ == '__main__':
     try:
-        raise SystemExit(main())
+        main()
     except Exception as exc:
-        detail = str(exc) if isinstance(exc, OSError) else type(exc).__name__
-        log("STOPPED before startup: " + detail)
+        log(f'STOPPED: {exc}')
         raise SystemExit(1)
+
